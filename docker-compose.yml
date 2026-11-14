@@ -1,0 +1,523 @@
+services:
+  # --- Identity & Access Management ---
+  waf:
+    build: ./waf
+    container_name: waf
+    ports:
+      - "8081:8080"
+    environment:
+      RESTRICTED_EXTENSIONS: ".cmd/ .com/ .config/ .dll/ .sql/ .py/ "
+      PARANOIA: 1
+      BACKEND: "http://kong-dp:8000"
+      PROXY_SSL: "off"
+      MSG_403: "Forbidden by WAF"
+
+      # ── Mode control ──────────────────────────────────────
+      MODSEC_RULE_ENGINE: "On" # Prevention mode (blocks requests)
+      # MODSEC_RULE_ENGINE: "off" # ← switch to off to enable development mode ( warning only)
+
+      # ── Audit logging ─────────────────────────────────────
+      MODSEC_AUDIT_ENGINE: "On" # log only blocked requests
+      MODSEC_AUDIT_LOG: /var/log/modsec_audit.log
+      MODSEC_AUDIT_LOG_FORMAT: "JSON" # structured logs
+
+      # ── Tuning ────────────────────────────────────────────
+      ANOMALY_INBOUND: 5 # score threshold to block a request
+      ANOMALY_OUTBOUND: 4
+
+    restart: on-failure
+    depends_on:
+      kong-dp:
+        condition: service_healthy
+    volumes:
+      - ./waf/logs/modsec_audit.log:/var/log/modsec_audit.log # Map specific audit log file
+  keycloak-db:
+    image: quay.io/sclorg/postgresql-15-c9s:latest
+    container_name: keycloak-db
+    environment:
+      POSTGRESQL_DATABASE: keycloak
+      POSTGRESQL_USER: keycloak
+      POSTGRESQL_PASSWORD: password
+      POSTGRESQL_ADMIN_PASSWORD: password
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "keycloak"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - keycloak_data:/var/lib/pgsql/data
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    container_name: keycloak
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: password
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+      # Expose the management interface on :9000 so we can probe /health/ready
+      # without needing curl/wget inside the (UBI-based) Keycloak image.
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8080:8080"
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json
+    command: start-dev --import-realm
+    healthcheck:
+      # Keycloak ships neither curl nor wget; use bash's /dev/tcp shim to
+      # query /health/ready on the management port (9000). This endpoint
+      # only returns 200 once Keycloak has finished booting AND completed
+      # the realm import, which is exactly what dependents need to wait on.
+      test:
+        - "CMD-SHELL"
+        - "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3 | head -n 1 | grep -q '200'"
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      # Realm import + JVM warm-up easily takes 30-60s on a cold start.
+      start_period: 60s
+  # --- Kong Database ---
+  kong-db:
+    image: postgres:13
+    container_name: kong-db
+    environment:
+      POSTGRES_USER: kong
+      POSTGRES_DB: kong
+      POSTGRES_PASSWORD: kong
+    volumes:
+      - kong_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "kong"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  kong-migrations:
+    image: kong:3.9.1
+    container_name: kong-migrations
+    environment:
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-db
+      KONG_PG_USER: kong
+      KONG_PG_PASSWORD: kong
+    depends_on:
+      - kong-db
+    command: /bin/sh -c "kong migrations bootstrap || true && kong migrations up && kong migrations finish"
+    restart: on-failure
+
+  deck:
+    image: kong/deck
+    container_name: deck
+    environment:
+      DECK_KONG_ADDR: http://kong-cp:8001
+    volumes:
+      - ./gateway:/gateway
+    working_dir: /gateway
+    command: gateway sync /gateway/kong_final.yaml
+    depends_on:
+      kong-cp:
+        condition: service_healthy
+
+  # --- API Gateway: Hybrid mode cluster cert generation (one-shot) ---
+  # Writes /certs/cluster.crt + /certs/cluster.key into the shared
+  # `kong_cluster_certs` named volume the first time the stack starts.
+  # On subsequent starts the existing certs are preserved.
+  kong-cluster-cert-gen:
+    image: kong:3.9.1
+    container_name: kong-cluster-cert-gen
+    user: root
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        if [ ! -f /certs/cluster.crt ] || [ ! -f /certs/cluster.key ]; then
+          echo "Generating new Kong hybrid cluster certificate..."
+          kong hybrid gen_cert /certs/cluster.crt /certs/cluster.key
+          chmod 644 /certs/cluster.crt
+          chmod 644 /certs/cluster.key
+        else
+          echo "Cluster certs already exist; skipping generation."
+        fi
+    volumes:
+      - kong_cluster_certs:/certs
+    restart: "no"
+
+  # --- API Gateway: Control Plane (private, no host port mapping) ---
+  # Owns the database, Admin API, Admin GUI, and the cluster control/telemetry
+  # endpoints that data planes connect to over mTLS. Reachable only from the
+  # internal docker network.
+  kong-cp:
+    image: kong:3.9.1
+    container_name: kong-cp
+    environment:
+      KONG_ROLE: control_plane
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-db
+      KONG_PG_USER: kong
+      KONG_PG_PASSWORD: kong
+      KONG_CLUSTER_CERT: /certs/cluster.crt
+      KONG_CLUSTER_CERT_KEY: /certs/cluster.key
+      KONG_CLUSTER_LISTEN: "0.0.0.0:8005"
+      KONG_CLUSTER_TELEMETRY_LISTEN: "0.0.0.0:8006"
+      KONG_PROXY_LISTEN: "off"
+      KONG_ADMIN_LISTEN: "0.0.0.0:8001"
+      KONG_ADMIN_GUI_LISTEN: "0.0.0.0:8002"
+      KONG_ADMIN_GUI_URL: http://localhost:8002
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: cjson
+      KONG_PLUGINS: bundled,simple-validator,ai-proxy,tenant-restriction,gateway-signature
+      KONG_LOG_LEVEL: debug
+    volumes:
+      - kong_cluster_certs:/certs:ro
+      - ./gateway/plugins/simple-validator:/usr/local/share/lua/5.1/kong/plugins/simple-validator
+      - ./gateway/plugins/tenant-restriction:/usr/local/share/lua/5.1/kong/plugins/tenant-restriction
+      - ./gateway/plugins/gateway-signature:/usr/local/share/lua/5.1/kong/plugins/gateway-signature
+    expose:
+      - "8001"
+      - "8002"
+      - "8005"
+      - "8006"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: on-failure
+    depends_on:
+      kong-db:
+        condition: service_healthy
+      kong-migrations:
+        condition: service_completed_successfully
+      kong-cluster-cert-gen:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  # --- API Gateway: Data Plane (publicly exposed) ---
+  # DB-less; pulls config from the control plane over the mTLS cluster
+  # channel. Serves all proxy traffic on 8000/8443 and exposes the Status
+  # API (with prometheus metrics) on 8100.
+  kong-dp:
+    image: kong:3.9.1
+    container_name: kong-dp
+    environment:
+      KONG_ROLE: data_plane
+      KONG_DATABASE: "off"
+      KONG_CLUSTER_CONTROL_PLANE: kong-cp:8005
+      KONG_CLUSTER_TELEMETRY_ENDPOINT: kong-cp:8006
+      KONG_CLUSTER_CERT: /certs/cluster.crt
+      KONG_CLUSTER_CERT_KEY: /certs/cluster.key
+      KONG_LUA_SSL_TRUSTED_CERTIFICATE: /certs/cluster.crt
+      KONG_PROXY_LISTEN: "0.0.0.0:8000, 0.0.0.0:8443 ssl"
+      KONG_ADMIN_LISTEN: "off"
+      KONG_STATUS_LISTEN: "0.0.0.0:8100"
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: cjson
+      KONG_PLUGINS: bundled,simple-validator,ai-proxy,tenant-restriction,gateway-signature
+      KONG_LOG_LEVEL: debug
+    volumes:
+      - kong_cluster_certs:/certs:ro
+      - ./gateway/plugins/simple-validator:/usr/local/share/lua/5.1/kong/plugins/simple-validator
+      - ./gateway/plugins/tenant-restriction:/usr/local/share/lua/5.1/kong/plugins/tenant-restriction
+      - ./gateway/plugins/gateway-signature:/usr/local/share/lua/5.1/kong/plugins/gateway-signature
+    ports:
+      - "8000:8000"
+      - "8443:8443"
+      - "8100:8100"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: on-failure
+    depends_on:
+      kong-cp:
+        condition: service_healthy
+      kong-cluster-cert-gen:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  # --- Backend API (FastAPI) ---
+  intent-classifier:
+    build:
+      context: .
+      dockerfile: intent_classifier_service/Dockerfile
+    container_name: intent_classifier
+    environment:
+      PORT: 3010
+      REDIS_URL: redis://redis:6379/1
+      INTENT_TAXONOMY_PATH: /app/intent_taxonomy/intent_labels_v1.yaml
+      CLASSIFIER_BACKEND: hybrid
+      INTENT_CACHE_KEY_VERSION: v8-hybrid
+      INTENT_CACHE_FLUSH_ON_START: "true"
+      INTENT_CLASSIFIER_CACHE_TTL_SECONDS: "3600"
+    ports:
+      - "3010:3010"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:3010/readyz', timeout=5)\"",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 180s
+    restart: on-failure
+
+  backend:
+    build: ./fastapi_backend
+    container_name: fastapi_backend
+    environment:
+      PORT: 3000
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_REALM: newRealm
+      # Internal Docker network connection to platform-db on 5432
+      PLATFORM_DB_URL: postgresql://platform_admin:platform_pass@platform-db:5432/platform_permissions
+      CORS_ORIGIN: http://localhost:5173,http://localhost:3000,http://localhost:8000,http://localhost:8081,http://197.14.4.163:8000,http://197.14.4.163:5173
+      REDIS_URL: redis://redis:6379/0
+      QUOTAS_FILE_PATH: quotas.yaml
+      OPA_ENABLED: "true"
+      OPA_URL: http://opa:8181
+      OPA_POLICY_PATH: /v1/data/orchestrator
+      OPA_DATA_PATH: /v1/data/policies
+      OPA_TIMEOUT_SECONDS: "2.0"
+      KONG_ADMIN_URL: http://kong-cp:8001
+      INTENT_CLASSIFIER_URL: http://intent-classifier:3010
+      INTENT_CLASSIFIER_TIMEOUT_SECONDS: "15"
+      INTENT_CLASSIFIER_ENABLED: "true"
+      INTENT_CLASSIFIER_SHADOW: "false"
+      INTENT_TAXONOMY_PATH: /app/intent_taxonomy/intent_labels_v1.yaml
+      GATEWAY_SIGNATURE_SECRET: dev-gateway-hmac-secret-change-me
+      GATEWAY_SIGNATURE_MAX_SKEW_SECONDS: "300"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./fastapi_backend:/app
+      - ./intent_taxonomy:/app/intent_taxonomy:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: on-failure
+    depends_on:
+      keycloak:
+        condition: service_started
+      platform-db:
+        condition: service_healthy
+      opa:
+        condition: service_started
+      intent-classifier:
+        condition: service_healthy
+
+  # --- Policy Decision Point (Open Policy Agent) ---
+  opa:
+    image: openpolicyagent/opa:0.65.0
+    container_name: opa
+    command:
+      - "run"
+      - "--server"
+      - "--addr=0.0.0.0:8181"
+      - "--log-level=info"
+      - "/policies"
+      - "/data/policies.json"
+    ports:
+      - "8181:8181"
+    volumes:
+      - ./opa/policies:/policies:ro
+      - ./opa/data:/data:ro
+    restart: on-failure
+
+  # --- Frontend Application ---
+  frontend:
+    build: ./frontend
+    container_name: frontend
+    command: npm run dev -- --host
+    environment:
+      VITE_KEYCLOAK_URL: http://localhost:8080
+      VITE_KEYCLOAK_REALM: newRealm
+      VITE_KEYCLOAK_CLIENT_ID: myclient
+      # The URL Kong serves the frontend on (or the dev server directly)
+      VITE_APP_URL: http://localhost:5173
+      VITE_API_PROXY_TARGET: http://kong-dp:80
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      kong-dp:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+
+  # --- Helper Services ---
+  hello_world:
+    build: ./hello_world
+    container_name: hello_world
+    ports:
+      - "8003:8002"
+    volumes:
+      - ./hello_world:/app
+      - /app/node_modules
+    depends_on:
+      - keycloak
+  kong-logger:
+    build: ./kong-logger
+    container_name: kong-logger
+    environment:
+      PORT: 9999
+      PLATFORM_DB_URL: postgresql://platform_admin:platform_pass@platform-db:5432/platform_permissions
+      LOGS_DIR: /app/logs
+    ports:
+      - "9999:9999"
+    volumes:
+      - ./kong-logger:/app
+      - /app/node_modules
+    depends_on:
+      kong-dp:
+        condition: service_healthy
+      platform-db:
+        condition: service_healthy
+  # --- Platform Database (Permissions & Orchestrator) ---
+  platform-db:
+    image: postgres:15
+    container_name: platform-db
+    environment:
+      POSTGRES_USER: platform_admin
+      POSTGRES_DB: platform_permissions
+      POSTGRES_PASSWORD: platform_pass
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "pg_isready",
+          "-U",
+          "platform_admin",
+          "-d",
+          "platform_permissions",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - platform_db_data:/var/lib/postgresql/data
+      - ./backend/scripts/init-platform-db.sql:/docker-entrypoint-initdb.d/init-platform-db.sql
+      - ./backend/scripts/init-platform-db-usage.sql:/docker-entrypoint-initdb.d/init-platform-db-usage.sql
+    ports:
+      - "5433:5432" # Map to 5433 to avoid conflict with Kong DB on host if needed
+
+  # --- Cache & Counters ---
+  redis:
+    image: redis:alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # --- Observability & Monitoring ---
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./monitoring/prometheus/rules:/etc/prometheus/rules
+    ports:
+      - "9090:9090"
+    networks:
+      default:
+        aliases:
+          - prometheus
+    depends_on:
+      - backend
+      - alertmanager
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.0
+    container_name: alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+    volumes:
+      - ./monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml
+    ports:
+      - "9093:9093"
+    networks:
+      default:
+        aliases:
+          - alertmanager
+
+  grafana:
+    image: grafana/grafana:10.4.1
+    container_name: grafana
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SECURITY_ALLOW_EMBEDDING=true
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    depends_on:
+      - prometheus
+      - alertmanager
+      - loki
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards
+
+  loki:
+    image: grafana/loki:2.9.6
+    container_name: loki
+    command: -config.file=/etc/loki/local-config.yaml
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./monitoring/loki/local-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+    restart: on-failure
+    networks:
+      default:
+        aliases:
+          - loki
+
+  promtail:
+    image: grafana/promtail:2.9.6
+    container_name: promtail
+    command: -config.file=/etc/promtail/promtail-config.yaml
+    volumes:
+      - ./kong-logger/logs:/var/log/kong-access:ro
+      - ./monitoring/promtail/promtail-config.yaml:/etc/promtail/promtail-config.yaml:ro
+      - promtail_positions:/tmp
+    depends_on:
+      loki:
+        condition: service_started
+      kong-logger:
+        condition: service_started
+    restart: on-failure
+
+volumes:
+  keycloak_data: {}
+  kong_db_data: {}
+  kong_cluster_certs: {}
+  platform_db_data: {}
+  loki_data: {}
+  promtail_positions: {}

@@ -1,0 +1,163 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# intent-classifier.yaml — HuggingFace zero-shot intent classification + Redis cache
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: intent-taxonomy-v1
+  namespace: ai-application
+  labels:
+    app: intent-classifier
+    project: enterprise-ai-gateway
+data:
+  intent_labels_v1.yaml: |
+    version: "1"
+    confidence_threshold: 0.32
+    hypothesis_template: "This is related to {}."
+    candidate_labels:
+      - general_chat
+      - code_generation
+      - summarization
+      - advanced_chat
+    label_hypotheses:
+      general_chat: "casual chat and everyday small talk"
+      code_generation: "software and programming"
+      summarization: "brief summaries and TL;DR of content"
+      advanced_chat: "formal proofs and deep technical theory"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: intent-classifier-config
+  namespace: ai-application
+  labels:
+    app: intent-classifier
+    project: enterprise-ai-gateway
+data:
+  PORT: "3010"
+  # REDIS_URL comes from redis-secret (synced from Vault)
+  # ── Vault integration ──────────────────────────────────────────────────────
+  VAULT_ENABLED: "true"
+  VAULT_ADDR: "http://vault.ai-data.svc.cluster.local:8200"
+  VAULT_TOKEN: "dev-root-token"
+  VAULT_MOUNT: "secret"
+  INTENT_TAXONOMY_PATH: "/etc/intent-taxonomy/intent_labels_v1.yaml"
+  CLASSIFIER_BACKEND: "hybrid"
+  HF_ZERO_SHOT_MODEL: "typeform/distilbert-base-uncased-mnli"
+  HYPOTHESIS_TEMPLATE: "This is related to {}."
+  INTENT_CONFIDENCE_THRESHOLD: "0.28"
+  INTENT_CLASSIFIER_CACHE_TTL_SECONDS: "3600"
+  INTENT_CLASSIFIER_LRU_MAX: "10000"
+  INTENT_CACHE_KEY_VERSION: "v8-hybrid"
+  INTENT_CACHE_FLUSH_ON_START: "true"
+  HF_HOME: "/var/cache/huggingface"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: intent-classifier
+  namespace: ai-application
+  labels:
+    app: intent-classifier
+    project: enterprise-ai-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: intent-classifier
+  template:
+    metadata:
+      labels:
+        app: intent-classifier
+    spec:
+      containers:
+        - name: intent-classifier
+          image: localhost:5000/api-gateways-intent-classifier:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3010
+          env:
+            - name: CLASSIFIER_BACKEND
+              value: "hybrid"
+            - name: INTENT_CACHE_KEY_VERSION
+              value: "v8-hybrid"
+            - name: INTENT_CACHE_FLUSH_ON_START
+              value: "true"
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-secret
+                  key: REDIS_URL_DB1
+          envFrom:
+            - configMapRef:
+                name: intent-classifier-config
+          volumeMounts:
+            - name: intent-taxonomy
+              mountPath: /etc/intent-taxonomy
+              readOnly: true
+            - name: hf-cache
+              mountPath: /var/cache/huggingface
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3010
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3010
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+      volumes:
+        - name: intent-taxonomy
+          configMap:
+            name: intent-taxonomy-v1
+        - name: hf-cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: intent-classifier
+  namespace: ai-application
+  labels:
+    app: intent-classifier
+    project: enterprise-ai-gateway
+spec:
+  selector:
+    app: intent-classifier
+  ports:
+    - port: 3010
+      targetPort: 3010
+  type: ClusterIP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: intent-classifier-hpa
+  namespace: ai-application
+  labels:
+    project: enterprise-ai-gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: intent-classifier
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

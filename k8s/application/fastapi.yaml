@@ -1,0 +1,186 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# fastapi.yaml  —  Layer 3: AI Orchestration Backend
+#
+# The brain of the platform. Handles:
+#   - JWT validation
+#   - Intent classification → AI model routing
+#   - PII detection (Presidio + regex; spaCy still installed for get_nlp dependency)
+#   - OPA policy evaluation
+#   - Token quota enforcement (Redis)
+#   - Prompt injection scanning
+#   - SSE streaming to frontend
+#
+# 3 replicas minimum. HPA scales to 10 under load.
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fastapi-config
+  namespace: ai-application
+  labels:
+    app: fastapi
+    project: enterprise-ai-gateway
+data:
+  PORT: "3000"
+  KEYCLOAK_URL: "http://keycloak.ai-application.svc.cluster.local:8080/auth"
+  KEYCLOAK_REALM: "newRealm"
+  CORS_ORIGIN: "http://localhost,http://127.0.0.1,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000"
+  # REDIS_URL comes from redis-secret (synced from Vault); do not use passwordless URLs here
+  OPA_ENABLED: "true"
+  OPA_URL: "http://opa.ai-application.svc.cluster.local:8181"
+  OPA_POLICY_PATH: "/v1/data/orchestrator"
+  OPA_DATA_PATH: "/v1/data/policies"
+  OPA_TIMEOUT_SECONDS: "2.0"
+  OPA_STRICT_SYNC: "true"
+  OPA_ALLOW_LOCAL_FALLBACK: "true"
+  KONG_ADMIN_URL: "http://kong-cp.ai-gateway.svc.cluster.local:8001"
+  ENVIRONMENT: "production"
+  INTENT_CLASSIFIER_URL: "http://intent-classifier.ai-application.svc.cluster.local:3010"
+  INTENT_CLASSIFIER_TIMEOUT_SECONDS: "50"
+  INTENT_CLASSIFIER_ENABLED: "true"
+  INTENT_CLASSIFIER_SHADOW: "false"
+  INTENT_TAXONOMY_PATH: "/etc/intent-taxonomy/intent_labels_v1.yaml"
+  # ── Vault integration ────────────────────────────────────────────────────
+  VAULT_ENABLED: "true"
+  VAULT_ADDR: "http://vault.ai-data.svc.cluster.local:8200"
+  VAULT_TOKEN: "dev-root-token"
+  VAULT_MOUNT: "secret"
+  # HuggingFace model cache (DistilBERT warm-up at startup)
+  HF_HOME: "/var/cache/huggingface"
+  # Presidio spaCy model — must match `python -m spacy download` in Dockerfile
+  PRESIDIO_SPACY_MODEL: "en_core_web_sm"
+  GATEWAY_SIGNATURE_SECRET: "dev-gateway-hmac-secret-change-me"
+  GATEWAY_SIGNATURE_MAX_SKEW_SECONDS: "300"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fastapi
+  namespace: ai-application
+  labels:
+    app: fastapi
+    project: enterprise-ai-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fastapi
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: fastapi
+    spec:
+      containers:
+        - name: fastapi
+          image: localhost:5000/api-gateways-backend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: fastapi-config
+          env:
+            - name: PLATFORM_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: platform-db-secret
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-secret
+                  key: REDIS_URL
+          volumeMounts:
+            - name: intent-taxonomy
+              mountPath: /etc/intent-taxonomy
+              readOnly: true
+          resources:
+            requests:
+              memory: "1Gi"
+              cpu: "100m"
+            limits:
+              memory: "2Gi"
+              cpu: "1000m"
+          startupProbe:
+            httpGet:
+              path: /api/
+              port: 3000
+            periodSeconds: 10
+            failureThreshold: 90
+          livenessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+      volumes:
+        - name: intent-taxonomy
+          configMap:
+            name: intent-taxonomy-v1
+---
+# Service: Kong DP reaches FastAPI via this internal DNS name
+apiVersion: v1
+kind: Service
+metadata:
+  name: fastapi
+  namespace: ai-application
+  labels:
+    app: fastapi
+    project: enterprise-ai-gateway
+spec:
+  selector:
+    app: fastapi
+  ports:
+    - port: 3000
+      targetPort: 3000
+  type: ClusterIP
+---
+# HorizontalPodAutoscaler: scales FastAPI pods based on CPU load
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fastapi-hpa
+  namespace: ai-application
+  labels:
+    project: enterprise-ai-gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fastapi
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70 # scale up when average CPU > 70%
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80 # scale up when average memory > 80%
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60 # wait 60s before scaling up again
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60 # add at most 2 pods per minute
+    scaleDown:
+      stabilizationWindowSeconds: 300 # wait 5 min before scaling down
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120 # remove at most 1 pod per 2 minutes

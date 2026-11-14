@@ -1,0 +1,158 @@
+# =============================================================================
+# Rapport / thesis artifacts (keep locally, do not publish)
+# =============================================================================
+rapport_stage_extracted_images/
+rapport_stage.pdf
+pfe_project.zip
+pfe_project/
+raport_diagram_sources/
+raport_stage_extracted_images/
+finallrapport.zip
+*.pdf
+DOC-*
+M.B. Massouda.pdf
+
+# LaTeX / thesis chapters at repo root (optional local drafts)
+/chapter*.tex
+/references.bib
+
+# =============================================================================
+# Python
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.hypothesis/
+
+# =============================================================================
+# Node.js
+# =============================================================================
+node_modules/
+dist/
+.next/
+build/
+.npm/
+.turbo/
+
+# =============================================================================
+# Environment & secrets
+# =============================================================================
+.env
+.env.*
+*.env
+!.env.example
+!**/.env.example
+token.json
+token.*.json
+secrets/
+vault-data/
+*.key
+*.pem
+*.crt
+!.crt.example
+.hf_token
+jwks.json
+*_secret.yaml
+!*.example.yaml
+!*-secret.example.yaml
+
+# =============================================================================
+# Docker volumes & runtime data
+# =============================================================================
+postgres-data/
+keycloak_data/
+kong_db_data/
+platform_db_data/
+*.sql.gz
+
+# DB dumps / exports (not schema init scripts under **/scripts/)
+/keycloak_data.sql
+/malware.sql
+/engine.bin
+
+# =============================================================================
+# Logs & test run artifacts
+# =============================================================================
+*.log
+waf/logs/
+kong-logger/kong-logs.json
+kong-logger/logs/
+backend_logs.txt
+verification_results.txt
+chat-test-results*.json
+chat-test-results*.txt
+CHAT_TEST_RESULTS.md
+*_dump.txt
+_pdf_extract.txt
+pdf_text_dump.txt
+excel_dump.txt
+doc_dump.txt
+
+# =============================================================================
+# Temp / debug / one-off dumps
+# =============================================================================
+tmp/
+.temp_research/
+temp_payload.json
+test.png
+body.txt
+**/body.txt
+k8s_debug.yaml
+keep_for_reference.yaml
+openapi_debug.json
+all_plugins.json
+plugins_output.json
+plugins_output_utf8.json
+plugins_utf8.json
+models.json
+
+# Kong declarative dumps (runtime exports — not source of truth)
+kong.yml
+kong_v2.yaml
+plugins.json
+routes.json
+services.json
+upstreams.json
+consumers.json
+certificates.json
+
+# =============================================================================
+# IDE / OS
+# =============================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# =============================================================================
+# Archives & binaries
+# =============================================================================
+*.zip
+*.7z
+*.rar
+*.bin
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.onnx
+
+# =============================================================================
+# Excel / local planning dumps (keep backlog.csv if useful — ignore xlsx copies)
+# =============================================================================
+AI_Orchestration_Backlog*.xlsx
+AI-orchestrator final version.md
